@@ -4,11 +4,10 @@ import groovy.json.JsonSlurperClassic
 /**
  * Checks the current and latest available version of Octopus Deploy.
  *
- * Current version : read from the local Octopus server REST API.
- * Latest version  : parsed from the public https://octopus.com/downloads page
- *                   so the result reflects the true publicly available release,
- *                   not the license-gated MaximumAvailableVersionCoveredByLicense
- *                   field returned by the server status API.
+ * Both the current version and the latest available version (including build
+ * number) are obtained from the local Octopus Deploy server REST API:
+ *   - current version  : GET /api            → .Version
+ *   - latest available : GET /api/serverstatus → .MaximumAvailableVersionCoveredByLicense
  *
  * @param params.serverUrl             Octopus Deploy server URL (required)
  * @param params.apiKeyCredentialsId   Jenkins credentials ID for the Octopus API key (required)
@@ -17,9 +16,9 @@ import groovy.json.JsonSlurperClassic
  *                        updateAvailable, downloadUrl, error
  */
 def call(Map params = [:]) {
-    def serverUrl            = params.serverUrl
-    def apiKeyCredentialsId  = params.apiKeyCredentialsId
-    def silent               = params.silent ?: false
+    def serverUrl           = params.serverUrl
+    def apiKeyCredentialsId = params.apiKeyCredentialsId
+    def silent              = params.silent ?: false
 
     def result = [
         productName    : 'Octopus Deploy',
@@ -45,14 +44,14 @@ def call(Map params = [:]) {
     }
 
     // ------------------------------------------------------------------ //
-    // Step 1 — Current version from local Octopus server (unchanged)     //
+    // All version data comes from the local Octopus server API            //
     // ------------------------------------------------------------------ //
     try {
         if (!silent) echo "Checking Octopus Deploy version from server: ${serverUrl}"
 
         withCredentials([string(credentialsId: apiKeyCredentialsId, variable: 'OCTOPUS_API_KEY')]) {
             try {
-                // Fetch server status (used only for informational logging below)
+                // --- Server status: latest available version + upgrade flags ---
                 def statusResponse = httpRequest(
                     url              : "${serverUrl}/api/serverstatus",
                     httpMode         : 'GET',
@@ -64,11 +63,12 @@ def call(Map params = [:]) {
                 def statusJson = new JsonSlurperClassic().parseText(statusResponse.content)
 
                 if (!silent) {
-                    echo "IsUpgradeAvailable (server): ${statusJson.IsUpgradeAvailable}"
+                    echo "IsUpgradeAvailable: ${statusJson.IsUpgradeAvailable}"
+                    echo "MaximumAvailableVersionCoveredByLicense: ${statusJson.MaximumAvailableVersionCoveredByLicense}"
                     echo "MaintenanceExpires: ${statusJson.MaintenanceExpires}"
                 }
 
-                // Fetch current version from the API root
+                // --- Current version from API root ---
                 def apiRootResponse = httpRequest(
                     url              : "${serverUrl}/api",
                     httpMode         : 'GET',
@@ -80,12 +80,12 @@ def call(Map params = [:]) {
                 def apiRootJson = new JsonSlurperClassic().parseText(apiRootResponse.content)
                 def currentVersion = apiRootJson.Version
 
-                if (currentVersion && currentVersion ==~ /^\d+\.\d+\.\d+(\.\d+)?$/) {
+                if (isValidVersion(currentVersion)) {
                     result.currentVersion = currentVersion
                     if (!silent) echo "Current Octopus Deploy version: ${result.currentVersion}"
                 } else {
-                    // Fallback: inspect response headers for the version
-                    if (!silent) echo "Version not found in API root body; falling back to server headers…"
+                    // Fallback: read version from response headers
+                    if (!silent) echo "Version not in API root body; falling back to server headers…"
                     def headResponse = httpRequest(
                         url              : "${serverUrl}",
                         httpMode         : 'HEAD',
@@ -93,14 +93,8 @@ def call(Map params = [:]) {
                         validResponseCodes: '200,302,403',
                         ignoreSslErrors  : true
                     )
-                    def octopusNodeHeader = (headResponse.headers['octopus-node']
-                                            ?: headResponse.headers['Octopus-Node'])?.getAt(0)
-                    def headerVersion = octopusNodeHeader
-                            ?.tokenize(';')
-                            ?.find { it.trim().startsWith('version=') }
-                            ?.split('=')?.last()?.trim()
-
-                    if (headerVersion && headerVersion ==~ /^\d+\.\d+\.\d+(\.\d+)?$/) {
+                    def headerVersion = extractHeaderVersion(headResponse.headers)
+                    if (isValidVersion(headerVersion)) {
                         result.currentVersion = headerVersion
                         if (!silent) echo "Current Octopus Deploy version (from header): ${result.currentVersion}"
                     } else {
@@ -110,58 +104,42 @@ def call(Map params = [:]) {
                     }
                 }
 
-                // Informational logging from server status (no longer used to set latestVersion)
-                if (!silent && statusJson.IsMajorMinorUpgrade) {
-                    echo "Note: a major/minor upgrade is available according to the server"
+                // --- Latest available version + build from server status ---
+                // MaximumAvailableVersionCoveredByLicense is in YYYY.MINOR.BUILD format
+                // and represents the highest version the server is aware of and licensed for.
+                def latestVersion = statusJson.MaximumAvailableVersionCoveredByLicense?.toString()?.trim()
+
+                if (isValidVersion(latestVersion)) {
+                    result.latestVersion   = latestVersion
+                    // Honour the server's own upgrade flag when present; fall back to
+                    // a semantic comparison in case the flag is null/false.
+                    result.updateAvailable = statusJson.IsUpgradeAvailable ?:
+                            VersionUtils.isNewerVersion(latestVersion, result.currentVersion)
+
+                    if (!silent) {
+                        echo "Latest Octopus Deploy version (covered by license): ${result.latestVersion}"
+                        echo "Update available: ${result.updateAvailable ? 'YES' : 'NO'}"
+                        if (statusJson.MaintenanceExpires) {
+                            echo "Maintenance expires: ${statusJson.MaintenanceExpires}"
+                        }
+                        if (statusJson.IsMajorMinorUpgrade) {
+                            echo "Major/minor upgrade available: YES"
+                        }
+                    }
+                } else {
+                    result.error = "Invalid or missing latest version in server response: '${latestVersion ?: 'null'}'"
+                    if (!silent) echo "Error: ${result.error}"
                 }
 
             } catch (Exception e) {
-                result.error = "Could not check current Octopus Deploy version via server API: ${e.message}"
+                result.error = "Could not retrieve Octopus Deploy version via server API: ${e.message}"
                 if (!silent) echo "Error: ${result.error}"
                 return result
             }
         } // end withCredentials
 
     } catch (Exception e) {
-        result.error = "Error during current-version check: ${e.message}"
-        if (!silent) echo "Error: ${result.error}"
-        return result
-    }
-
-    // ------------------------------------------------------------------ //
-    // Step 2 — Latest version from https://octopus.com/downloads         //
-    //                                                                     //
-    // This is intentionally outside withCredentials: the public downloads //
-    // page requires no authentication and gives the true latest release,  //
-    // regardless of the license the local server holds.                   //
-    // ------------------------------------------------------------------ //
-    try {
-        if (!silent) echo "Fetching latest version from https://octopus.com/downloads…"
-
-        def downloadsResponse = httpRequest(
-            url              : 'https://octopus.com/downloads',
-            httpMode         : 'GET',
-            timeout          : 60,
-            validResponseCodes: '200',
-            ignoreSslErrors  : false
-        )
-
-        def latestVersion = parseVersionFromHtml(downloadsResponse.content)
-
-        if (latestVersion) {
-            result.latestVersion    = latestVersion
-            result.updateAvailable  = VersionUtils.isNewerVersion(latestVersion, result.currentVersion)
-            if (!silent) {
-                echo "Latest Octopus Deploy version (octopus.com/downloads): ${result.latestVersion}"
-                echo "Update available: ${result.updateAvailable ? 'YES' : 'NO'}"
-            }
-        } else {
-            result.error = 'Could not parse latest version from octopus.com/downloads'
-            if (!silent) echo "Error: ${result.error}"
-        }
-
-    } catch (Exception e) {
-        result.error = "Failed to fetch latest version from octopus.com/downloads: ${e.message}"
+        result.error = "Unexpected error during Octopus version check: ${e.message}"
         if (!silent) echo "Error: ${result.error}"
     }
 
@@ -184,34 +162,28 @@ def call(Map params = [:]) {
 }
 
 // ---------------------------------------------------------------------------
-// @NonCPS — pure data transformation; must NOT call any CPS pipeline steps.
-//
-// Tries three progressively less specific patterns so that the method stays
-// resilient to minor page-structure changes on octopus.com/downloads.
-//
-// Priority 1 — filename in a download link:
-//   …/OctopusServer.2024.3.9876-x64.msi   →  2024.3.9876
-//   (most reliable; Octopus has used this naming convention for many years)
-//
-// Priority 2 — data-version attribute injected by the React front-end:
-//   data-version="2024.3.9876"
-//
-// Priority 3 — bare year-based version token in visible text or JSON blobs:
-//   e.g. "version":"2024.3.9876"  or  <span>2024.3.9876</span>
+// @NonCPS helpers — pure data operations; must NOT call any CPS pipeline steps.
+// Groovy's =~ operator returns java.util.regex.Matcher which is not
+// serializable, so any method that calls .find() / .group() must be @NonCPS
+// to avoid NotSerializableException during pipeline checkpointing.
 // ---------------------------------------------------------------------------
+
+/** Returns true when the string looks like a valid MAJOR.MINOR.PATCH version. */
 @NonCPS
-private String parseVersionFromHtml(String html) {
-    // Priority 1: version embedded in a download filename
-    def m = html =~ /OctopusServer[._\-](\d+\.\d+\.\d+(?:\.\d+)?)/
-    if (m.find()) return m.group(1)
+private boolean isValidVersion(String v) {
+    return v && v ==~ /^\d+\.\d+\.\d+(\.\d+)?$/
+}
 
-    // Priority 2: explicit data-version attribute
-    m = html =~ /data-version=["'](\d+\.\d+\.\d+(?:\.\d+)?)["']/
-    if (m.find()) return m.group(1)
-
-    // Priority 3: year-prefixed version token (YYYY.minor.patch)
-    m = html =~ /\b(20\d{2}\.\d+\.\d+(?:\.\d+)?)\b/
-    if (m.find()) return m.group(1)
-
-    return null
+/**
+ * Extracts the Octopus version string from the HTTP response headers map.
+ * Checks both 'octopus-node' and 'Octopus-Node' header names since
+ * different proxy/reverse-proxy setups may normalise the casing.
+ * Header value format: "OctopusDeploy;version=2024.3.9876;instanceId=…"
+ */
+@NonCPS
+private String extractHeaderVersion(Map headers) {
+    def raw = (headers['octopus-node'] ?: headers['Octopus-Node'])?.getAt(0)
+    if (!raw) return null
+    def m = raw =~ /version=(\d+\.\d+\.\d+(?:\.\d+)?)/
+    return m.find() ? m.group(1) : null
 }
